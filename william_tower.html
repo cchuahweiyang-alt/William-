@@ -1,0 +1,939 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WILLIAM · AI 大楼</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+  :root { --bg:#14120e; --panel:#1d1915; --ink:#f0e7d6; --muted:#8c8070; --accent:#e9a23b; --line:#2f2820; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:"Noto Sans SC",system-ui,sans-serif; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.08em; }
+  h1 span { color:var(--muted); font-weight:400; font-size:12px; margin-left:10px; letter-spacing:0; }
+  .ctl { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  button { background:none; color:var(--accent); border:1px solid var(--accent); padding:5px 12px; border-radius:4px; cursor:pointer; font:inherit; font-size:12px; }
+  button.on { background:var(--accent); color:var(--bg); }
+  #stage { position:relative; width:100%; height:min(72vh,700px); cursor:grab; touch-action:none; }
+  #stage:active { cursor:grabbing; }
+  #stage canvas { display:block; width:100%; height:100%; }
+  .hint { position:absolute; left:12px; bottom:10px; font-size:11px; color:var(--muted); pointer-events:none; }
+  #log { font-size:12px; color:var(--muted); height:140px; overflow:auto; padding:8px 16px; background:var(--panel); border-top:1px solid var(--line); font-family:ui-monospace,monospace; }
+  #log div { padding:2px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WILLIAM<span>12 层 · 26 Agent · 咖啡 / 阅读 / 天空花园</span></h1>
+  <div class="ctl">
+    <button id="zin">放大 ＋</button>
+    <button id="zout">缩小 －</button>
+    <button id="sim" class="on">模拟器：开</button>
+    <button id="ws">连接后端 WebSocket</button>
+  </div>
+</header>
+<div id="stage"><div class="hint">拖动旋转 · 双指捏合缩放 · 滚轮缩放</div></div>
+<div id="log"></div>
+
+<script>
+// ================= 大楼结构 =================
+// 楼层：0 大堂咖啡 · 1–9 办公层 · 10 阅读层 · 11 天空花园
+const NF = 12;
+const DEPTS = [
+  { no: '01', name: 'Client',      color: '#7fb7e6', roles: ['接待', '分派', '归档'] },
+  { no: '02', name: 'Finance',     color: '#e6b97f', roles: ['对账', '发票', null] },
+  { no: '03', name: 'Support',     color: '#8fe0a8', roles: ['工单', '回复', '质检'] },
+  { no: '04', name: 'Sales',       color: '#e6a3c9', roles: ['线索', '跟进', '邮件'] },
+  { no: '05', name: 'Data',        color: '#9fb8e6', roles: ['清洗', '建模', '报表'] },
+  { no: '06', name: 'Research',    color: '#c9b3e6', roles: ['检索', '摘要', '对比'] },
+  { no: '07', name: 'Ops Control', color: '#e6c97f', roles: ['监控', '告警', '日志'] },
+  { no: '08', name: 'Studio',      color: '#e69a7f', roles: ['设计', '文案', '排版'] },
+  { no: '09', name: 'The Brain',   color: '#f0e08a', roles: ['总调度', '规划', '复核'] },
+];
+const AMENITY = {
+  coffee:  { f: 0,  x: 3.8,  z: 1.6, label: '咖啡吧', task: '喝咖啡' },
+  library: { f: 10, x: 1.6,  z: 1.6, label: '阅读层', task: '看文件 / 读书' },
+  garden:  { f: 11, x: -1.2, z: 1.4, label: '天空花园', task: '看风景' },
+  lounge:  { f: 0,  x: -5.5, z: 1.6, label: '休息区', task: '闲聊' },
+  bar:     { f: 11, x: 4.5,  z: 0.8, label: '小酒吧', task: '喝酒' },
+  smoke:   { f: 11, x: 8.5,  z: 1.8, label: '吸烟角', task: '抽烟' },
+  games:   { f: 10, x: 5.5,  z: 3.2, label: '乒乓球', task: '打乒乓球' },
+};
+
+const GAP = 3.0, SLAB = 0.22, BASE = 1.0;
+const W2 = 10.5, D2 = 5.4;                  // 楼板半宽 / 半深
+const ELEV_X = -9.0, AGENT_Z = 0.2, HUDDLE_X = 1.6, HUDDLE_Z = 2.0;
+const BAY_X = [-3.6, 1.6, 6.8];
+const SCALE = 0.82;
+const STATE_TEXT = { idle: '待命', walking: '移动中', working: '工作中', done: '完成' };
+const TASKS = ['出一版封面', '核对告警日志', '写周报摘要', '检查数据面板', '对账第 3 批', '回复工单 #482'];
+
+const floorTop = i => BASE + i * GAP + SLAB / 2;
+function yOf(f) {
+  const i = Math.min(Math.floor(f), NF - 1);
+  return floorTop(i) + (f - i) * GAP;
+}
+
+// 26 个 agent，楼层号 = DEPTS 的编号（01 在 1 层）
+const agents = [];
+DEPTS.forEach(d => {
+  const fi = parseInt(d.no, 10);
+  d.roles.forEach((role, slot) => {
+    if (!role) return;
+    agents.push({
+      id: `${d.no}-${slot}`, name: `${role} Agent`, color: d.color, dept: d.no,
+      homeF: fi, homeX: BAY_X[slot],
+      f: fi, x: BAY_X[slot], z: AGENT_Z,
+      target: null, state: 'idle', timer: 0, dir: 0, rot: 0,
+      task: null, atHome: true, labelKey: '',
+    });
+  });
+});
+const byId = Object.fromEntries(agents.map(a => [a.id, a]));
+
+// ================= 状态入口（模拟器 / WebSocket 共用） =================
+// 事件：{ agent:'09-0', state:'working' }                       在自己的工位
+//      { agent:'09-0', state:'working', room:'05' }            去 05 办公层协作
+//      { agent:'09-0', state:'working', room:'coffee' }        去咖啡吧（也可 library / garden）
+//      { agent:'09-0', state:'idle' | 'done' }                 回工位
+function spotFor(room) {
+  if (AMENITY[room]) return { f: AMENITY[room].f, x: AMENITY[room].x, z: AMENITY[room].z };
+  const fi = parseInt(room, 10);
+  if (fi >= 1 && fi <= 9) return { f: fi, x: HUDDLE_X, z: HUDDLE_Z };
+  return null;
+}
+function applyEvent(ev) {
+  const a = byId[ev.agent];
+  if (!a) return;
+  if (ev.state === 'working') {
+    const spot = ev.room ? spotFor(ev.room) : null;
+    if (ev.room && !spot) return;
+    if (spot) {
+      a.target = { ...spot, x: spot.x + (ev.side === 'L' ? -.9 : ev.side === 'R' ? .9 : (Number(a.id.split('-')[1]) - 1) * .8), next: 'working', home: false, activity: ev.act || ev.room, side: ev.side };
+      const name = AMENITY[ev.room] ? AMENITY[ev.room].label : `${ev.room} 办公层`;
+      log(`${a.name} → 前往${name}`);
+    } else {
+      a.target = { f: a.homeF, x: a.homeX, z: AGENT_Z, next: 'working', home: true };
+      log(`${a.name} 在工位开始工作`);
+    }
+    a.state = 'walking';
+  } else if (ev.state === 'idle' || ev.state === 'done') {
+    a.target = { f: a.homeF, x: a.homeX, z: AGENT_Z, next: 'idle', home: true };
+    a.state = ev.state === 'done' ? 'done' : 'walking';
+    if (ev.state === 'done') log(`${a.name} 完成任务，回到工位`);
+  }
+}
+
+// 模拟器：一半在工位，一半去咖啡吧 / 阅读层 / 花园 / 别的办公层
+let simOn = true;
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const ROOM_POOL = ['coffee', 'coffee', 'library', 'garden', 'garden'];
+setInterval(() => {
+  if (!simOn) return;
+  const idle = agents.filter(a => a.state === 'idle');
+  if (!idle.length) return;
+  const a = pick(idle);
+  let room;
+  const r = Math.random();
+  if (r < 0.45) room = undefined;
+  else if (r < 0.75) room = pick(ROOM_POOL);
+  else room = pick(DEPTS.filter(d => d.no !== a.dept)).no;
+  a.task = room && AMENITY[room] ? AMENITY[room].task : pick(TASKS);
+  applyEvent({ agent: a.id, state: 'working', room });
+}, 1500);
+
+document.getElementById('sim').onclick = e => {
+  simOn = !simOn;
+  e.target.textContent = '模拟器：' + (simOn ? '开' : '关');
+  e.target.classList.toggle('on', simOn);
+};
+
+// 放大 / 缩小
+function zoom(k) { dist = Math.min(150, Math.max(40, dist * k)); }
+document.getElementById('zin').onclick = () => zoom(.8);
+document.getElementById('zout').onclick = () => zoom(1.25);
+
+// WebSocket 接入
+let socket = null;
+document.getElementById('ws').onclick = () => {
+  const url = prompt('WebSocket 地址', 'ws://localhost:8765/william');
+  if (!url) return;
+  socket = new WebSocket(url);
+  socket.onopen = () => {
+    simOn = false;
+    const s = document.getElementById('sim');
+    s.textContent = '模拟器：关'; s.classList.remove('on');
+    log('已连接后端，模拟器已关闭');
+  };
+  socket.onmessage = m => {
+    let msg;
+    try { msg = JSON.parse(m.data); } catch (_) { return; }
+    const a = byId[msg.agent];
+    if (a && msg.task) a.task = msg.task;
+    applyEvent(msg);
+    if (msg.result) log(`${a ? a.name : msg.agent} 的结果：${msg.result.slice(0, 120)}`);
+  };
+  socket.onclose = () => {
+    socket = null;
+    agents.forEach(a => { if (a.state === 'working') a.timer = 0; });
+    log('后端连接断开');
+  };
+};
+
+// ================= 3D 场景 =================
+const stage = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#050a14');
+scene.fog = new THREE.Fog('#050a14', 110, 260);
+
+const camera = new THREE.PerspectiveCamera(30, 1, .1, 800);
+let azim = .5, camElev = .16, dist = 110;
+const TARGET = new THREE.Vector3(0, 17, 0);
+
+scene.add(new THREE.HemisphereLight('#b8f4ff', '#0a1420', .7));
+const sun = new THREE.DirectionalLight('#cfefff', 1.0);
+sun.position.set(22, 46, 26);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -40, right: 40, top: 50, bottom: -10, near: 1, far: 200 });
+sun.shadow.bias = -.0004;
+scene.add(sun);
+
+const M = {
+  slab:  new THREE.MeshStandardMaterial({ color: '#2a2622', roughness: .9 }),
+  wood:  new THREE.MeshStandardMaterial({ color: '#8a6a4b', roughness: .55 }),
+  oak:   new THREE.MeshStandardMaterial({ color: '#b08a5c', roughness: .6 }),
+  dark:  new THREE.MeshStandardMaterial({ color: '#15181c', roughness: .4, metalness: .3 }),
+  metal: new THREE.MeshStandardMaterial({ color: '#3d434c', roughness: .35, metalness: .7 }),
+  glass: new THREE.MeshStandardMaterial({ color: '#6fdcff', transparent: true, opacity: .12, roughness: .05, depthWrite: false }),
+  orange:new THREE.MeshStandardMaterial({ color: '#e0622a', emissive: '#e0622a', emissiveIntensity: .2, roughness: .5 }),
+  pot:   new THREE.MeshStandardMaterial({ color: '#6b4b33', roughness: .8 }),
+  leaf:  new THREE.MeshStandardMaterial({ color: '#4f7a4a', roughness: .8 }),
+  leaf2: new THREE.MeshStandardMaterial({ color: '#6a9a5a', roughness: .8 }),
+  trunk: new THREE.MeshStandardMaterial({ color: '#4a3525', roughness: .9 }),
+  skin:  new THREE.MeshStandardMaterial({ color: '#e8b48a', roughness: .6 }),
+  hair:  new THREE.MeshStandardMaterial({ color: '#2a2118', roughness: .8 }),
+  pants: new THREE.MeshStandardMaterial({ color: '#2d2a33', roughness: .8 }),
+  cream: new THREE.MeshStandardMaterial({ color: '#efe3c8', roughness: .7 }),
+  counter:new THREE.MeshStandardMaterial({ color: '#4a3a2a', roughness: .5 }),
+};
+
+function mesh(w, h, d, mat, x = 0, y = 0, z = 0, cast = true) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = cast; m.receiveShadow = true;
+  return m;
+}
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+function textSprite(text, bg, fg, sx, sy, size = 60) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = bg; roundRect(g, 4, 4, 504, 120, 24); g.fill();
+  g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `600 ${size}px "Noto Sans SC", sans-serif`;
+  g.fillText(text, 256, 66);
+  const tex = new THREE.CanvasTexture(c); tex.encoding = THREE.sRGBEncoding;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sp.scale.set(sx, sy, 1); sp.renderOrder = 10;
+  return sp;
+}
+function treeAt(x, z, s = 1) {
+  const g = new THREE.Group();
+  const t = mesh(.3 * s, 1.6 * s, .3 * s, M.trunk, 0, .8 * s, 0);
+  const c = new THREE.Mesh(new THREE.IcosahedronGeometry(1.2 * s, 0), Math.random() < .5 ? M.leaf : M.leaf2);
+  c.position.set(0, 2.3 * s, 0); c.castShadow = true;
+  g.add(t, c); g.position.set(x, 0, z);
+  return g;
+}
+
+// ---- 城市：周围的天际线 ----
+let seed = 11;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const winMat = new THREE.MeshStandardMaterial({ color: '#e9c98a', emissive: '#e9c98a', emissiveIntensity: .6 });
+for (let i = 0; i < 0; i++) {
+  const ang = rnd() * Math.PI * 2;
+  const r = 36 + rnd() * 70;
+  const x = Math.cos(ang) * r, z = Math.sin(ang) * r - 10;
+  if (Math.abs(x) < 20 && z > -10) continue;
+  const h = 10 + rnd() * 46, w = 4 + rnd() * 6, dp = 4 + rnd() * 5;
+  const b = mesh(w, h, dp, new THREE.MeshStandardMaterial({ color: '#2a2a36', roughness: .8, metalness: .2 }), x, h / 2, z);
+  scene.add(b);
+  const win = mesh(w * .7, h * .6, .05, winMat, x, h * .5, z + dp / 2 + .03, false);
+  win.material = winMat;
+  scene.add(win);
+}
+
+// ---- 地面、广场、喷泉、道路 ----
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: '#232b23', roughness: 1 }));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+scene.add(ground);
+const plaza = new THREE.Mesh(new THREE.PlaneGeometry(36, 20), new THREE.MeshStandardMaterial({ color: '#3a3832', roughness: .9 }));
+plaza.rotation.x = -Math.PI / 2; plaza.position.set(0, .03, 14); plaza.receiveShadow = true;
+scene.add(plaza);
+const road = new THREE.Mesh(new THREE.PlaneGeometry(400, 10), M.dark);
+road.rotation.x = -Math.PI / 2; road.position.set(0, .04, 30); road.receiveShadow = true;
+scene.add(road);
+
+// 喷泉
+const fountainBase = new THREE.Mesh(new THREE.CylinderGeometry(4, 4.2, .6, 32), M.cream);
+fountainBase.position.set(0, .3, 14); fountainBase.castShadow = true; fountainBase.receiveShadow = true;
+scene.add(fountainBase);
+const water = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 3.4, .1, 32), new THREE.MeshStandardMaterial({ color: '#1aa8d8', emissive: '#19c8ff', emissiveIntensity: .9, roughness: .2, metalness: .3 }));
+water.position.set(0, .62, 14);
+scene.add(water);
+const jet = new THREE.Mesh(new THREE.CylinderGeometry(.18, .3, 2.2, 12), new THREE.MeshStandardMaterial({ color: '#cfe8f0', transparent: true, opacity: .55 }));
+jet.position.set(0, 1.7, 14);
+scene.add(jet);
+
+// 地面网格：科幻感的底座
+const grid = new THREE.GridHelper(220, 110, '#1fd8ff', '#0b3340');
+grid.position.y = .06;
+grid.material.transparent = true;
+grid.material.opacity = .35;
+scene.add(grid);
+
+// 广场树
+[[-14, 6], [14, 6], [-16, 20], [16, 20], [-9, 26], [9, 26]].forEach(([x, z]) => scene.add(treeAt(x, z, 1.3)));
+
+// 停靠的车
+const carMats = ['#8a2a2a', '#2a4a7a', '#c9c2b0', '#2a2a2a'].map(c => new THREE.MeshStandardMaterial({ color: c, roughness: .4, metalness: .5 }));
+for (let i = 0; i < 8; i++) {
+  const car = mesh(2.8, .9, 1.3, carMats[i % carMats.length], -60 + i * 16, .5, 30 + (i % 2 ? 1.5 : -1.5));
+  scene.add(car);
+}
+
+// ---- 大楼外观 ----
+const TOP_Y = floorTop(NF - 1) + 2.6;       // 花园护栏顶
+const fin = mesh(.24, TOP_Y, .24, new THREE.MeshStandardMaterial({ color: '#28f0ff', emissive: '#28f0ff', emissiveIntensity: 1.3 }), -W2 - .6, TOP_Y / 2, D2 + .02);
+scene.add(fin);
+// 楼顶大字 WILLIAM
+const brand = textSprite('WILLIAM', 'rgba(3,10,18,.9)', '#7ff4ff', 14, 3.2, 96);
+brand.position.set(0, TOP_Y + 3.5, 0);
+scene.add(brand);
+// 大堂入口大字
+const lobbyBrand = textSprite('WILLIAM · 大堂', 'rgba(3,10,18,.88)', '#7ff4ff', 8, 2, 70);
+lobbyBrand.position.set(0, floorTop(0) + 2.6, D2 + .3);
+scene.add(lobbyBrand);
+
+// ---- 每一层 ----
+const agentScreens = {};
+const floorRooms = [];
+for (let i = 0; i < NF; i++) {
+  const c = BASE + i * GAP;
+  const top = floorTop(i);
+  const isGarden = i === NF - 1;
+  const isLobby = i === 0;
+  const isLibrary = i === 10;
+  const isOffice = i >= 1 && i <= 9;
+
+  // 楼板
+  const deckMat = isGarden ? new THREE.MeshStandardMaterial({ color: '#6a5036', roughness: .7 }) : M.slab;
+  // 楼板在电梯井处留空，轿厢可以穿过
+  scene.add(mesh(1.2, SLAB, D2 * 2 + .4, deckMat, -10.1, c, 0));
+  scene.add(mesh(19.2, SLAB, D2 * 2 + .4, deckMat, 1.1, c, 0));
+
+  // 地毯
+  const rugColor = isOffice ? new THREE.Color(DEPTS[i - 1].color).multiplyScalar(.28)
+                 : isLobby ? new THREE.Color('#5a4a38') : isLibrary ? new THREE.Color('#4a3d2a') : new THREE.Color('#3a5a3a');
+  const rug = new THREE.Mesh(new THREE.PlaneGeometry(W2 * 2 - .4, D2 * 2 - .4), new THREE.MeshStandardMaterial({ color: rugColor, roughness: .95 }));
+  rug.rotation.x = -Math.PI / 2; rug.position.set(0, top + .01, 0); rug.receiveShadow = true;
+  scene.add(rug);
+
+  if (!isGarden) {
+    // 玻璃幕墙
+    const gy = top + 1.3;
+    scene.add(mesh(W2 * 2, 2.6, .05, M.glass, 0, gy, D2, false));
+    scene.add(mesh(W2 * 2, 2.6, .05, M.glass, 0, gy, -D2, false));
+    scene.add(mesh(.05, 2.6, D2 * 2, M.glass, W2, gy, 0, false));
+    for (let k = 0; k <= 9; k++) {
+      const x = -W2 + k * (W2 * 2 / 9);
+      scene.add(mesh(.07, 2.6, .08, M.metal, x, gy, D2 + .02, false));
+    }
+    scene.add(mesh(W2 * 2 + .2, .08, .14, new THREE.MeshStandardMaterial({ color: '#28f0ff', emissive: '#28f0ff', emissiveIntensity: 1.1 }), 0, top + 2.6, D2 + .02, false));
+  } else {
+    // 花园护栏：玻璃 + 金属立柱
+    scene.add(mesh(W2 * 2, 1.1, .04, M.glass, 0, top + .65, D2, false));
+    scene.add(mesh(W2 * 2, 1.1, .04, M.glass, 0, top + .65, -D2, false));
+    scene.add(mesh(.04, 1.1, D2 * 2, M.glass, W2, top + .65, 0, false));
+    scene.add(mesh(.04, 1.1, D2 * 2, M.glass, -W2, top + .65, 0, false));
+    for (let k = 0; k <= 9; k++) {
+      const x = -W2 + k * (W2 * 2 / 9);
+      scene.add(mesh(.08, 1.15, .08, M.metal, x, top + .6, D2, false));
+    }
+  }
+
+  // 电梯门（每层）
+  scene.add(mesh(1.0, 2.2, .08, M.dark, ELEV_X, top + 1.1, D2 + .02, false));
+  scene.add(mesh(.04, 2.2, .04, new THREE.MeshStandardMaterial({ color: '#f0e08a', emissive: '#f0e08a', emissiveIntensity: .7 }), ELEV_X, top + 1.1, D2 + .06, false));
+
+  // 楼层标签
+  const labelText = isLobby ? '00 Lobby · 咖啡'
+                  : isLibrary ? '10 Library · 阅读'
+                  : isGarden ? '11 Sky Garden · 花园'
+                  : `${DEPTS[i - 1].no} ${DEPTS[i - 1].name}`;
+  const label = textSprite(labelText, 'rgba(20,17,13,.88)', '#efe6d6', 3.2, .65, 40);
+  label.position.set(-W2 - 3.4, top + 1.3, D2 + .4);
+  scene.add(label);
+
+  // 灯
+  const lampColor = isOffice ? new THREE.Color(DEPTS[i - 1].color).lerp(new THREE.Color('#ffd9a0'), .6) : new THREE.Color('#ffd9a0');
+  const lamp = new THREE.PointLight(lampColor, .5, 22, 2);
+  lamp.position.set(0, top + 2.4, 0);
+  scene.add(lamp);
+
+  // --- 各层内容 ---
+  if (isOffice) {
+    const d = DEPTS[i - 1];
+    d.roles.forEach((role, slot) => {
+      const x = BAY_X[slot];
+      scene.add(mesh(1.8, .1, .8, M.wood, x, top + .85, -1.5));
+      scene.add(mesh(.08, .85, .7, M.dark, x - .85, top + .42, -1.5));
+      scene.add(mesh(.08, .85, .7, M.dark, x + .85, top + .42, -1.5));
+      scene.add(mesh(1.1, .7, .05, M.dark, x, top + 1.5, -1.9));
+      if (!role) {
+        const tag = textSprite('空位', 'rgba(30,30,30,.85)', '#8a7e6c', 1.8, .6, 56);
+        tag.position.set(x, top + 1.6, -1.5);
+        scene.add(tag);
+        return;
+      }
+      const sm = new THREE.MeshStandardMaterial({ color: '#0d1a22', emissive: d.color, emissiveIntensity: .25 });
+      scene.add(mesh(1.0, .6, .02, sm, x, top + 1.5, -1.86, false));
+      agentScreens[`${d.no}-${slot}`] = sm;
+    });
+    scene.add(mesh(.45, .45, .45, M.pot, W2 - 1, top + .22, 2.4));
+    const lf = new THREE.Mesh(new THREE.IcosahedronGeometry(.5, 0), M.leaf);
+    lf.position.set(W2 - 1, top + .9, 2.4); lf.castShadow = true; scene.add(lf);
+  }
+
+  if (isLobby) {
+    // 咖啡吧：吧台 + 咖啡机 + 几张圆桌
+    scene.add(mesh(4.6, 1.1, .9, M.counter, 3.8, top + .55, -.6));
+    scene.add(mesh(4.8, .08, 1.1, M.oak, 3.8, top + 1.14, -.6, false));
+    scene.add(mesh(.8, .9, .6, M.dark, 3.2, top + 1.6, -.6));
+    const cup = new THREE.Mesh(new THREE.CylinderGeometry(.2, .16, .35, 16), M.cream);
+    cup.position.set(4.6, top + 1.35, -.6); cup.castShadow = true; scene.add(cup);
+    const sign = textSprite('COFFEE', 'rgba(20,17,13,.9)', '#e9a23b', 3, 1, 56);
+    sign.position.set(3.8, top + 2.3, -.6);
+    scene.add(sign);
+    [[-1, 2], [1.2, 2], [3.4, 2.2]].forEach(([x, z]) => {
+      const t = new THREE.Mesh(new THREE.CylinderGeometry(.7, .7, .1, 24), M.oak);
+      t.position.set(x, top + .8, z); t.castShadow = true; t.receiveShadow = true; scene.add(t);
+      const s = new THREE.Mesh(new THREE.CylinderGeometry(.08, .08, .8, 10), M.dark);
+      s.position.set(x, top + .4, z); scene.add(s);
+      [-1, 1].forEach(sd => {
+        const ch = mesh(.5, .06, .5, M.wood, x + sd * 1.0, top + .5, z);
+        scene.add(ch);
+      });
+    });
+    // 入口大堂绿植
+    [-5.2, 5.2].forEach(x => {
+      scene.add(mesh(.7, .7, .7, M.pot, x, top + .35, -2.2));
+      const lf = new THREE.Mesh(new THREE.IcosahedronGeometry(.8, 0), M.leaf2);
+      lf.position.set(x, top + 1.5, -2.2); lf.castShadow = true; scene.add(lf);
+    });
+  }
+
+  if (isLibrary) {
+    // 书架墙
+    const bookColors = [M.book, M.wood, M.oak];
+    for (let k = 0; k < 6; k++) {
+      const x = -5 + k * 2.0;
+      scene.add(mesh(1.8, 2.4, .5, M.wood, x, top + 1.2, -3.0 + .35));
+      const bk = new THREE.MeshStandardMaterial({ color: ['#8a3b3b', '#3b5a8a', '#c9a15a', '#5a7a4a'][k % 4], roughness: .8 });
+      [.5, 1.1, 1.7].forEach(yy => scene.add(mesh(1.5, .28, .3, bk, x, top + yy, -2.75, false)));
+    }
+    // 阅读桌 + 台灯
+    [[-2.5, 1.4], [2.6, 1.6]].forEach(([x, z]) => {
+      const t = mesh(2.0, .1, 1.0, M.oak, x, top + .8, z);
+      scene.add(t);
+      scene.add(mesh(.1, .8, .1, M.dark, x - .8, top + .4, z));
+      scene.add(mesh(.1, .8, .1, M.dark, x + .8, top + .4, z));
+      const lamp2 = new THREE.PointLight('#ffd08a', .4, 6, 2);
+      lamp2.position.set(x, top + 1.8, z); scene.add(lamp2);
+      scene.add(mesh(.3, .3, .3, M.cream, x, top + 1.05, z));
+      // 沙发
+      scene.add(mesh(2.4, .5, .8, new THREE.MeshStandardMaterial({ color: '#6a4a3a', roughness: .8 }), x, top + .3, z + 2.2));
+    });
+  }
+
+  if (isGarden) {
+    // 花园：树、长椅、花盆、牌子
+    [[-5.5, -2], [-1.5, -2.6], [3.2, -2.2], [5.5, 1.2], [-5.6, 2.2], [1.8, 2.1]].forEach(([x, z], k) => {
+      scene.add(treeAt(x, z, 1.1 + (k % 2) * .3));
+    });
+    [[-2.5, 1.6], [2.8, 1.6]].forEach(([x, z]) => {
+      scene.add(mesh(2.4, .12, .7, M.wood, x, top + .55, z));
+      scene.add(mesh(2.4, .6, .1, M.wood, x, top + .9, z - .32));
+    });
+    for (let k = 0; k < 6; k++) {
+      const x = -4 + k * 1.7;
+      const pot = mesh(.5, .5, .5, M.pot, x, top + .25, -3.2);
+      scene.add(pot);
+      const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(.55, 0), M.leaf2);
+      bush.position.set(x, top + .9, -3.2); bush.castShadow = true; scene.add(bush);
+    }
+    const sign = textSprite('天空花园 · Sky Garden', 'rgba(20,17,13,.8)', '#efe6d6', 6, 1.5, 56);
+    sign.position.set(0, top + 3.2, -3.0);
+    scene.add(sign);
+  }
+
+  if (isLibrary || isLobby) {
+    // 阅读层和大堂的墙面小灯带
+    scene.add(mesh(W2 * 2 - .8, .05, .05, new THREE.MeshStandardMaterial({ color: '#e9a23b', emissive: '#e9a23b', emissiveIntensity: .5 }), 0, top + 2.5, -D2 + .1, false));
+  }
+}
+
+// 屋顶全息光环
+const ringMat = new THREE.MeshStandardMaterial({ color: '#28f0ff', emissive: '#28f0ff', emissiveIntensity: 1.2, transparent: true, opacity: .8 });
+const rings = [[7, .08, .35], [5.2, .06, -.5]].map(([r, tube, s]) => {
+  const m = new THREE.Mesh(new THREE.TorusGeometry(r, tube, 8, 120), ringMat);
+  m.rotation.x = 1.1;
+  m.position.set(0, TOP_Y + 4.5, 0);
+  scene.add(m);
+  return { m, s };
+});
+
+// 电梯井导轨（地面到楼顶）
+const shaftH = TOP_Y - BASE;
+scene.add(mesh(.1, shaftH, .1, M.metal, ELEV_X - .6, BASE + shaftH / 2, D2 - .3, false));
+scene.add(mesh(.1, shaftH, .1, M.metal, ELEV_X + .6, BASE + shaftH / 2, D2 - .3, false));
+
+// 电梯轿厢：有玻璃壁、门会滑开滑关，并且会带着 agent 上下楼
+const elev = { f: 0, dest: 0, rider: null, state: 'idle', t: 0, door: 0, queue: [] };
+const cab = new THREE.Group();
+cab.add(new THREE.Mesh(new THREE.BoxGeometry(1.0, 2.2, 1.0), M.glass));
+cab.add(mesh(1.0, .06, 1.0, M.metal, 0, -1.07, 0, false));
+const doorL = mesh(.46, 2.1, .05, M.metal, -.23, 0, .5, false);
+const doorR = mesh(.46, 2.1, .05, M.metal, .23, 0, .5, false);
+const cabLight = new THREE.PointLight('#ffe2b0', .6, 5, 2);
+cabLight.position.set(0, .6, 0);
+cab.add(doorL, doorR, cabLight);
+cab.position.set(ELEV_X, yOf(0) + 1.1, AGENT_Z);
+scene.add(cab);
+
+// 休闲区家具：休息区沙发与电视、小酒吧、吸烟角、乒乓球台
+{
+  const t0 = floorTop(0), t10 = floorTop(10), t11 = floorTop(11);
+  const SOFA = new THREE.MeshStandardMaterial({ color: '#5a4a6a', roughness: .85 });
+  const TV = new THREE.MeshStandardMaterial({ color: '#0a1a24', emissive: '#28f0ff', emissiveIntensity: .8 });
+  const GREEN = new THREE.MeshStandardMaterial({ color: '#1f6a4a', roughness: .6 });
+  const WHITE = new THREE.MeshStandardMaterial({ color: '#f2f2f2', roughness: .6 });
+  // 休息区
+  scene.add(mesh(3.0, 1.4, .1, M.dark, -5.5, t0 + 1.9, -4.8));
+  scene.add(mesh(2.8, 1.2, .04, TV, -5.5, t0 + 1.9, -4.74, false));
+  scene.add(mesh(3.6, .5, .9, SOFA, -5.5, t0 + .3, -3.2));
+  scene.add(mesh(3.6, .8, .3, SOFA, -5.5, t0 + .7, -3.6));
+  scene.add(mesh(1.6, .1, .9, M.oak, -5.5, t0 + .55, -2.0));
+  // 小酒吧
+  scene.add(mesh(3.6, 1.1, .8, M.counter, 4.5, t11 + .55, -1.6));
+  scene.add(mesh(3.8, .08, 1.0, M.oak, 4.5, t11 + 1.14, -1.6, false));
+  [3.9, 4.5, 5.1].forEach((x, k) => {
+    const bottle = new THREE.MeshStandardMaterial({ color: ['#3a7a3a', '#8a5a1a', '#5a2a6a'][k], roughness: .3 });
+    scene.add(mesh(.18, .5, .18, bottle, x, t11 + 1.4, -1.6, false));
+  });
+  // 吸烟角：烟灰缸柱
+  scene.add(mesh(.1, 1.0, .1, M.metal, 8.5, t11 + .5, 2.4, false));
+  const ashtray = new THREE.Mesh(new THREE.CylinderGeometry(.25, .2, .15, 16), M.metal);
+  ashtray.position.set(8.5, t11 + 1.05, 2.4); scene.add(ashtray);
+  // 乒乓球台（10 层）
+  scene.add(mesh(2.6, .1, 1.4, GREEN, 5.5, t10 + .85, 2.0));
+  scene.add(mesh(.04, .25, 1.4, WHITE, 5.5, t10 + .98, 2.0, false));
+  [[-1.1, -.55], [1.1, -.55], [-1.1, .55], [1.1, .55]].forEach(([dx, dz]) => {
+    scene.add(mesh(.1, .85, .1, M.dark, 5.5 + dx, t10 + .42, 2.0 + dz));
+  });
+}
+
+// ================= 角色（低模） =================
+function buildAgent(a) {
+  const g = new THREE.Group();
+  const cloth = new THREE.MeshStandardMaterial({ color: a.color, roughness: .7 });
+  const p = {};
+  p.legL = mesh(.16, .55, .18, M.pants, -.12, .28, 0);
+  p.legR = mesh(.16, .55, .18, M.pants, .12, .28, 0);
+  p.torso = mesh(.46, .55, .3, cloth, 0, .82, 0);
+  p.head = new THREE.Mesh(new THREE.SphereGeometry(.22, 16, 12), M.skin);
+  p.head.position.set(0, 1.36, 0); p.head.castShadow = true;
+  const hair = new THREE.Mesh(new THREE.SphereGeometry(.235, 16, 10, 0, Math.PI * 2, 0, Math.PI * .5), M.hair);
+  hair.position.set(0, 1.4, 0); hair.castShadow = true;
+  p.armL = new THREE.Group(); p.armL.position.set(-.31, 1.06, 0); p.armL.add(mesh(.14, .5, .16, cloth, 0, -.25, 0));
+  p.armR = new THREE.Group(); p.armR.position.set(.31, 1.06, 0); p.armR.add(mesh(.14, .5, .16, cloth, 0, -.25, 0));
+  p.hair = hair;
+  g.add(p.legL, p.legR, p.torso, p.head, hair, p.armL, p.armR);
+
+  const c = document.createElement('canvas'); c.width = 512; c.height = 160;
+  const tex = new THREE.CanvasTexture(c); tex.encoding = THREE.sRGBEncoding;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  sprite.scale.set(1.7, .55, 1); sprite.position.set(0, 2.2, 0); sprite.renderOrder = 10;
+  g.add(sprite);
+  a.label = { canvas: c, tex };
+  a.parts = p;
+  g.scale.setScalar(SCALE);
+  return g;
+}
+agents.forEach(a => {
+  a.group = buildAgent(a);
+  a.group.position.set(a.x, yOf(a.f), a.z);
+  scene.add(a.group);
+});
+
+// ================= 每帧逻辑 =================
+const SPEED_X = 3.0, SPEED_F = 2.0;
+function step(a, dt) {
+  if (a.state === 'working') {
+    a.timer -= dt;
+    if (a.timer <= 0) applyEvent({ agent: a.id, state: 'done' });
+    return;
+  }
+  if (a.state === 'done') { a.state = 'walking'; return; }
+  if (a.state !== 'walking' || !a.target) return;
+
+  const tgt = a.target;
+  const needFloor = Math.abs(a.f - tgt.f) > .001;
+  const goalX = needFloor ? ELEV_X : tgt.x;
+  const dx = goalX - a.x;
+  a.z += (tgt.z - a.z) * Math.min(1, dt * 3);
+  if (Math.abs(dx) > .02) {
+    a.x += Math.sign(dx) * Math.min(Math.abs(dx), SPEED_X * dt);
+    a.dir = Math.sign(dx);
+  } else if (needFloor) {
+    const df = tgt.f - a.f;
+    a.f += Math.sign(df) * Math.min(Math.abs(df), SPEED_F * dt);
+    a.dir = 0;
+  } else {
+    a.x = tgt.x; a.z = tgt.z; a.dir = 0;
+    a.atHome = tgt.home;
+    a.target = null;
+    if (tgt.next === 'working') { a.state = 'working'; a.timer = 4 + Math.random() * 3; }
+    else a.state = 'idle';
+  }
+}
+
+function labelKey(a) { return a.state + '|' + (a.task || '') + '|' + a.dept; }
+function refreshLabel(a) {
+  const key = labelKey(a);
+  if (a.labelKey === key) return;
+  a.labelKey = key;
+  const g = a.label.canvas.getContext('2d');
+  const working = a.state === 'working';
+  g.clearRect(0, 0, 512, 160);
+  g.fillStyle = working ? a.color : 'rgba(20,17,13,.9)';
+  roundRect(g, 4, 4, 504, 152, 28); g.fill();
+  g.fillStyle = working ? '#16130f' : '#efe6d6';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = '600 56px "Noto Sans SC", sans-serif';
+  g.fillText(a.name, 256, working && a.task ? 50 : 80);
+  g.font = '38px "Noto Sans SC", sans-serif';
+  g.fillText(working && a.task ? '· ' + a.task : STATE_TEXT[a.state], 256, working && a.task ? 110 : 80);
+  a.label.tex.needsUpdate = true;
+}
+
+function animate(a, t, dt) {
+  const p = a.parts;
+  const walking = a.state === 'walking';
+  const working = a.state === 'working';
+
+  const bob = walking ? Math.abs(Math.sin(t * 9)) * .05 : Math.sin(t * 2) * .01;
+  a.group.position.set(a.x, yOf(a.f) + bob, a.z);
+
+  let ang = a.rot;
+  if (working) ang = Math.PI;
+  else if (a.dir) ang = a.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+  a.rot += (ang - a.rot) * Math.min(1, dt * 8);
+  a.group.rotation.y = a.rot;
+
+  const sw = walking ? Math.sin(t * 9) * .7 : 0;
+  p.legL.rotation.x = sw; p.legR.rotation.x = -sw;
+  if (working) {
+    p.armL.rotation.x = -1.3 + Math.sin(t * 14) * .12;
+    p.armR.rotation.x = -1.3 + Math.sin(t * 14 + 1.5) * .12;
+  } else {
+    p.armL.rotation.x = -sw * .8; p.armR.rotation.x = sw * .8;
+  }
+
+  const sm = agentScreens[a.id];
+  if (sm) {
+    const target = working && a.atHome ? 1.4 : .25;
+    sm.emissiveIntensity += (target - sm.emissiveIntensity) * Math.min(1, dt * 4);
+  }
+  refreshLabel(a);
+}
+
+// ================= 相机 =================
+function updateCamera() {
+  const d = dist * Math.max(1, 1.2 / camera.aspect);
+  const cx = Math.sin(azim) * Math.cos(camElev) * d;
+  const cy = Math.sin(camElev) * d;
+  const cz = Math.cos(azim) * Math.cos(camElev) * d;
+  camera.position.set(TARGET.x + cx, TARGET.y + cy, TARGET.z + cz);
+  camera.lookAt(TARGET);
+}
+let drag = null;
+const el = renderer.domElement;
+const pts = new Map();
+let pinchD = 0;
+function pinchDist() {
+  const [p, q] = [...pts.values()];
+  return Math.hypot(p.clientX - q.clientX, p.clientY - q.clientY);
+}
+el.addEventListener('pointerdown', e => {
+  pts.set(e.pointerId, e);
+  el.setPointerCapture(e.pointerId);
+  if (pts.size === 1) drag = { x: e.clientX, y: e.clientY, az: azim, el: camElev };
+  if (pts.size === 2) { drag = null; pinchD = pinchDist(); }
+});
+el.addEventListener('pointermove', e => {
+  if (pts.has(e.pointerId)) pts.set(e.pointerId, e);
+  if (pts.size === 2) {
+    const d = pinchDist();
+    if (pinchD > 0 && d > 0) dist = Math.min(150, Math.max(40, dist * pinchD / d));
+    pinchD = d;
+    return;
+  }
+  if (!drag) return;
+  azim = drag.az - (e.clientX - drag.x) * .006;
+  camElev = Math.min(1.1, Math.max(.02, drag.el + (e.clientY - drag.y) * .004));
+});
+el.addEventListener('pointerup', e => { pts.delete(e.pointerId); drag = null; pinchD = 0; });
+el.addEventListener('pointercancel', e => { pts.delete(e.pointerId); drag = null; pinchD = 0; });
+el.addEventListener('wheel', e => {
+  e.preventDefault();
+  dist = Math.min(150, Math.max(40, dist + e.deltaY * .03));
+}, { passive: false });
+
+function resize() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// 社交与休闲：两人互动（闲聊、争论、大笑）或单人（喝酒、抽烟、打乒乓球）
+const SOCIAL = [
+  { act: 'chat',  room: 'lounge', label: '闲聊', pair: true },
+  { act: 'argue', room: 'lounge', label: '争论方案', pair: true },
+  { act: 'laugh', room: 'lounge', label: '哈哈大笑', pair: true },
+  { act: 'bar',   room: 'bar',    label: '喝酒' },
+  { act: 'smoke', room: 'smoke',  label: '抽烟' },
+  { act: 'games', room: 'games',  label: '打乒乓球', pair: true },
+];
+setInterval(() => {
+  if (!simOn) return;
+  const idle = agents.filter(a => a.state === 'idle');
+  if (idle.length < 2) return;
+  const s = pick(SOCIAL);
+  const a = pick(idle);
+  if (s.pair) {
+    const b = pick(idle.filter(x => x !== a));
+    const sideA = s.act === 'games' ? undefined : 'L';
+    const sideB = s.act === 'games' ? 'R' : 'R';
+    a.task = s.label; b.task = s.label;
+    applyEvent({ agent: a.id, state: 'working', room: s.room, act: s.act, side: sideA });
+    applyEvent({ agent: b.id, state: 'working', room: s.room, act: s.act, side: sideB });
+  } else {
+    a.task = s.label;
+    applyEvent({ agent: a.id, state: 'working', room: s.room, act: s.act });
+  }
+}, 2600);
+
+// ================= 电梯调度 =================
+// 流程：agent 走到电梯口排队 → 轿厢到达该层，门开，agent 进入 → 轿厢去目的层，门开，agent 走出
+function elevatorTick(dt) {
+  if (elev.state === 'idle') {
+    if (elev.rider) elev.dest = elev.rider.target ? elev.rider.target.f : elev.f;
+    else if (elev.queue.length) elev.dest = elev.queue[0].f;
+    else return;
+    if (Math.abs(elev.dest - elev.f) < .001) { elev.state = 'door'; elev.t = 0; }
+    else elev.state = 'move';
+    return;
+  }
+  if (elev.state === 'move') {
+    const d = elev.dest - elev.f;
+    elev.f += Math.sign(d) * Math.min(Math.abs(d), 2.4 * dt);
+    if (Math.abs(elev.dest - elev.f) < .001) { elev.f = elev.dest; elev.state = 'door'; elev.t = 0; }
+    return;
+  }
+  // 开门、停留、关门
+  elev.t += dt;
+  elev.door = elev.t < .6 ? elev.t / .6 : elev.t < 1.2 ? 1 : Math.max(0, 1 - (elev.t - 1.2) / .6);
+  if (elev.t >= 1.8) {
+    const r = elev.rider;
+    if (r && r.target && Math.abs(r.target.f - elev.f) < .001) {
+      r.inCab = false; r.queued = false; elev.rider = null;
+    } else if (!r && elev.queue.length && Math.abs(elev.queue[0].f - elev.f) < .001) {
+      const a = elev.queue.shift();
+      a.inCab = true; elev.rider = a;
+    }
+    elev.state = 'idle';
+  }
+}
+function updateCab() {
+  cab.position.set(ELEV_X, yOf(elev.f) + 1.1, AGENT_Z);
+  const o = elev.door * .3;
+  doorL.position.x = -.23 - o;
+  doorR.position.x = .23 + o;
+}
+
+// 移动：走到电梯口后排队，等轿厢；在轿厢里时跟随轿厢
+function stepV2(a, dt) {
+  if (a.state === 'working') {
+    a.timer -= dt;
+    if (a.timer <= 0) applyEvent({ agent: a.id, state: 'done' });
+    return;
+  }
+  if (a.state === 'done') { a.state = 'walking'; return; }
+  if (a.state !== 'walking' || !a.target) return;
+
+  const tgt = a.target;
+  if (a.inCab) { a.f = elev.f; a.x = ELEV_X; a.z = AGENT_Z + .1; return; }
+  const needFloor = Math.abs(a.f - tgt.f) > .001;
+  if (needFloor && Math.abs(a.x - ELEV_X) < .02) {
+    if (!a.queued) { a.queued = true; elev.queue.push(a); }
+    return;
+  }
+  const goalX = needFloor ? ELEV_X : tgt.x;
+  const dx = goalX - a.x;
+  a.z += (tgt.z - a.z) * Math.min(1, dt * 3);
+  if (Math.abs(dx) > .02) {
+    a.x += Math.sign(dx) * Math.min(Math.abs(dx), SPEED_X * dt);
+    a.dir = Math.sign(dx);
+  } else {
+    a.x = tgt.x; a.z = tgt.z; a.dir = 0;
+    a.atHome = tgt.home;
+    a.activity = tgt.home ? 'desk' : (tgt.activity || 'office');
+    a.side = tgt.side;
+    a.target = null;
+    if (tgt.next === 'working') { a.state = 'working'; a.timer = socket ? Infinity : 4 + Math.random() * 3; }
+    else a.state = 'idle';
+  }
+}
+
+// 动作：工位打字、咖啡吧端杯喝、阅读层低头看、花园抬头看风景、办公层协作手势
+function animateV2(a, t, dt) {
+  const p = a.parts;
+  const working = a.state === 'working';
+  const moving = a.state === 'walking' && !a.inCab;
+  const act = a.activity || 'desk';
+  const seated = working && act === 'desk';
+  p.torso.rotation.z = 0;
+
+  const bob = moving ? Math.abs(Math.sin(t * 9)) * .05 : Math.sin(t * 2) * .01;
+  a.group.position.set(a.x, yOf(a.f) + bob - (seated ? .42 : 0), a.z);
+
+  let ang = a.rot;
+  if (working && a.side && act !== 'games') ang = a.side === 'L' ? Math.PI / 2 : -Math.PI / 2;
+  else if (working) ang = act === 'garden' ? 0 : Math.PI;
+  else if (a.dir) ang = a.dir > 0 ? Math.PI / 2 : -Math.PI / 2;
+  a.rot += (ang - a.rot) * Math.min(1, dt * 8);
+  a.group.rotation.y = a.rot;
+  a.group.rotation.x += ((moving ? .06 : 0) - a.group.rotation.x) * Math.min(1, dt * 6);
+
+  const sw = moving ? Math.sin(t * 9) * .7 : 0;
+  if (seated) { p.legL.rotation.x = -1.4; p.legR.rotation.x = -1.4; }
+  else { p.legL.rotation.x = sw; p.legR.rotation.x = -sw; }
+
+  if (working && act === 'desk') {
+    p.armL.rotation.x = -1.25 + Math.sin(t * 14) * .12;
+    p.armR.rotation.x = -1.25 + Math.sin(t * 14 + 1.5) * .12;
+  } else if (working && act === 'coffee') {
+    const sip = (Math.sin(t * 1.3) + 1) / 2;
+    p.armR.rotation.x = -.3 - sip * 1.5;
+    p.armL.rotation.x = -.1;
+  } else if (working && act === 'library') {
+    p.armL.rotation.x = -.9 + Math.sin(t * 1.1) * .05;
+    p.armR.rotation.x = -.9 + Math.sin(t * 1.1) * .05;
+  } else if (working && act === 'garden') {
+    p.armL.rotation.x = Math.sin(t * .8) * .08;
+    p.armR.rotation.x = -Math.sin(t * .8) * .08;
+  } else if (working && act === 'lounge') {
+    // 闲聊：面对面，手势交替
+    const talk = Math.sin(t * 3 + a.x) * .5 + .5;
+    p.armL.rotation.x = -.6 + talk * .4;
+    p.armR.rotation.x = -.6 + Math.sin(t * 2.6 + 1) * .4;
+  } else if (working && act === 'laugh') {
+    // 大笑：身体抖动，双手拍肚子
+    const shake = Math.sin(t * 9) * .05;
+    p.torso.rotation.z = shake;
+    p.armL.rotation.x = -1.6 + shake;
+    p.armR.rotation.x = -1.6 - shake;
+  } else if (working && act === 'bar') {
+    // 碰杯喝酒
+    const toast = (Math.sin(t * 1.6) + 1) / 2;
+    p.armR.rotation.x = -.4 - toast * 1.3;
+    p.armL.rotation.x = -.3;
+  } else if (working && act === 'smoke') {
+    // 抽烟：手举到嘴边，慢慢放下
+    const puff = (Math.sin(t * .7) + 1) / 2;
+    p.armR.rotation.x = -.2 - puff * 1.2;
+    p.armL.rotation.x = -.3;
+  } else if (working && act === 'games') {
+    // 打乒乓球：手臂快速挥动
+    p.armR.rotation.x = -1.0 + Math.sin(t * 7) * .6;
+    p.armL.rotation.x = -.3;
+  } else if (working && act === 'argue') {
+    // 争论：双手激动地挥舞
+    p.armL.rotation.x = -1.2 + Math.sin(t * 9) * .7;
+    p.armR.rotation.x = -1.2 + Math.sin(t * 9 + 2) * .7;
+  } else if (working) {
+    p.armL.rotation.x = -.5 + Math.sin(t * 3) * .3;
+    p.armR.rotation.x = -.7 + Math.sin(t * 2.4 + 1) * .35;
+  } else {
+    p.armL.rotation.x = -sw * .8;
+    p.armR.rotation.x = sw * .8;
+  }
+
+  const hx = working && act === 'library' ? .45 : working && act === 'garden' ? -.35 : working && act === 'laugh' ? -.3 : working && act === 'smoke' ? -.2 : 0;
+  p.head.rotation.x += (hx - p.head.rotation.x) * Math.min(1, dt * 5);
+  const hy = working && act === 'argue' ? Math.sin(t * 10) * .35 : working ? 0 : Math.sin(t * .7 + a.x) * .3;
+  p.head.rotation.y += (hy - p.head.rotation.y) * Math.min(1, dt * 4);
+  p.hair.rotation.copy(p.head.rotation);
+
+  const sm = agentScreens[a.id];
+  if (sm) {
+    const target = working && act === 'desk' ? 1.4 : .25;
+    sm.emissiveIntensity += (target - sm.emissiveIntensity) * Math.min(1, dt * 4);
+  }
+  refreshLabel(a);
+}
+
+// ================= 主循环 =================
+const clock = new THREE.Clock();
+function frame() {
+  const dt = Math.min(clock.getDelta(), .05);
+  const t = clock.elapsedTime;
+  elevatorTick(dt);
+  updateCab();
+  rings.forEach(r => { r.m.rotation.y += r.s * dt; });
+  agents.forEach(a => { stepV2(a, dt); animateV2(a, t, dt); });
+  // 喷泉水柱轻微起伏
+  jet.scale.y = 1 + Math.sin(t * 3) * .08;
+  updateCamera();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+frame();
+
+// ================= 日志 =================
+function log(msg) {
+  const box = document.getElementById('log');
+  const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  box.insertAdjacentHTML('beforeend', `<div>${time}  ${msg}</div>`);
+  box.scrollTop = box.scrollHeight;
+}
+log(`WILLIAM 大楼已启动：${agents.length} 个 agent，${NF} 层（含大堂咖啡、阅读层、天空花园）`);
+</script>
+</body>
+</html>
